@@ -4,9 +4,11 @@ import argparse
 import ast
 import copy
 import importlib
+import math
 import multiprocessing as mp
 import os
 import queue
+import random
 import subprocess
 import sys
 import traceback
@@ -387,6 +389,10 @@ def main_batch(usr_args: dict[str, Any]) -> None:
     result_queue = ctx.Queue()
     stop_event = ctx.Event()
     episode_counter = ctx.Value("i", 0)
+    next_seed = ctx.Value("q", st_seed)
+    admission_condition = ctx.Condition()
+    # Detect a lost candidate even if its worker exits with code zero.
+    worker_finished = ctx.Array("b", worker_num, lock=False)
 
     for seed_value in range(st_seed, st_seed + max_seed_attempts):
         seed_queue.put(seed_value)
@@ -412,6 +418,9 @@ def main_batch(usr_args: dict[str, Any]) -> None:
                 result_queue,
                 stop_event,
                 episode_counter,
+                next_seed,
+                admission_condition,
+                worker_finished,
             )
         )
 
@@ -432,6 +441,9 @@ def main_batch(usr_args: dict[str, Any]) -> None:
             try:
                 message = result_queue.get(timeout=1.0)
             except queue.Empty:
+                for worker_id, worker in enumerate(workers):
+                    if worker.exitcode is not None and (worker.exitcode != 0 or not worker_finished[worker_id]):
+                        raise RuntimeError(f"Batch worker {worker_id} exited before finishing (exitcode={worker.exitcode})")
                 if all(not worker.is_alive() for worker in workers):
                     break
                 continue
@@ -460,14 +472,14 @@ def main_batch(usr_args: dict[str, Any]) -> None:
             if msg_type == "worker_error":
                 print(f"\033[91m[Batch Worker Error]\033[0m worker={message.get('worker_id')}")
                 print(message.get("traceback", ""))
-                worker_done += 1
-                continue
+                raise RuntimeError("Batch evaluation aborted after worker error")
             if msg_type == "worker_done":
                 worker_done += 1
                 continue
 
         stop_event.set()
     finally:
+        stop_event.set()
         for _ in range(worker_num):
             try:
                 seed_queue.put_nowait(None)
@@ -497,6 +509,11 @@ def main_batch(usr_args: dict[str, Any]) -> None:
         raise RuntimeError(
             f"Batch eval completed zero episodes. skipped_seeds={skipped}, "
             f"max_seed_attempts={max_seed_attempts}"
+        )
+    if completed < test_num:
+        raise RuntimeError(
+            f"Batch eval completed only {completed}/{test_num} episodes. "
+            f"skipped_seeds={skipped}, max_seed_attempts={max_seed_attempts}"
         )
 
     file_path = os.path.join(save_dir, "_result.txt")
@@ -528,6 +545,9 @@ def batch_eval_worker(
     result_queue,
     stop_event,
     episode_counter,
+    next_seed,
+    admission_condition,
+    worker_finished,
 ) -> None:
     task_name = usr_args["task_name"]
     action_type = str(usr_args.get("action_type", "joint"))
@@ -571,6 +591,9 @@ def batch_eval_worker(
                 instruction_type=instruction_type,
                 test_num=test_num,
                 episode_counter=episode_counter,
+                next_seed=next_seed,
+                admission_condition=admission_condition,
+                stop_event=stop_event,
             )
             local_episode_id += 1
             if result.get("type") == "episode_slot_exhausted":
@@ -578,7 +601,10 @@ def batch_eval_worker(
                 stop_event.set()
                 break
             result_queue.put(result)
+        worker_finished[worker_id] = 1
     except Exception:
+        # An unresolved candidate must abort admission, not strand later seeds.
+        stop_event.set()
         result_queue.put(
             {
                 "type": "worker_error",
@@ -597,12 +623,32 @@ def batch_eval_worker(
         result_queue.put({"type": "worker_done", "worker_id": worker_id})
 
 
-def allocate_batch_episode_id(episode_counter, test_num: int) -> int | None:
-    with episode_counter.get_lock():
-        episode_id = int(episode_counter.value)
-        if episode_id >= test_num:
+def allocate_batch_episode_id(
+    episode_counter,
+    test_num: int,
+    seed_value: int,
+    eligible: bool,
+    next_seed,
+    admission_condition,
+    stop_event,
+) -> int | None:
+    # Expert checks may finish out of order; commit valid and invalid candidates
+    # in seed order so only the first test_num eligible seeds receive a slot.
+    with admission_condition:
+        while seed_value != next_seed.value:
+            if stop_event.is_set():
+                return None
+            # Also wake on shutdown without requiring the parent to acquire a
+            # condition lock that an abruptly terminated worker may have held.
+            admission_condition.wait(timeout=1.0)
+        if stop_event.is_set():
             return None
-        episode_counter.value = episode_id + 1
+        episode_id = None
+        if eligible and episode_counter.value < test_num:
+            episode_id = int(episode_counter.value)
+            episode_counter.value = episode_id + 1
+        next_seed.value += 1
+        admission_condition.notify_all()
         return episode_id
 
 
@@ -622,10 +668,14 @@ def run_one_batch_episode(
     instruction_type: str | None,
     test_num: int,
     episode_counter,
+    next_seed,
+    admission_condition,
+    stop_event,
 ) -> dict[str, Any]:
     render_freq = args["render_freq"]
     args["render_freq"] = 0
     episode_info = {"info": {}}
+    skip_reason = None
 
     if expert_check:
         try:
@@ -634,32 +684,46 @@ def run_one_batch_episode(
             task_env.close_env()
         except UnStableError:
             task_env.close_env()
-            args["render_freq"] = render_freq
-            return {"type": "seed_skipped", "worker_id": worker_id, "seed": seed_value, "reason": "unstable"}
+            skip_reason = "unstable"
         except Exception as e:
             task_env.close_env()
-            args["render_freq"] = render_freq
             print(f"error occurs during expert check! seed={seed_value} err={type(e).__name__}: {e}")
-            return {"type": "seed_skipped", "worker_id": worker_id, "seed": seed_value, "reason": "expert_error"}
+            skip_reason = "expert_error"
 
-    if expert_check and not (task_env.plan_success and task_env.check_success()):
+    if skip_reason is None and expert_check and not (task_env.plan_success and task_env.check_success()):
+        skip_reason = "expert_failed"
+
+    eval_env_ready = False
+    if skip_reason is None:
         args["render_freq"] = render_freq
-        return {"type": "seed_skipped", "worker_id": worker_id, "seed": seed_value, "reason": "expert_failed"}
+        try:
+            task_env.setup_demo(now_ep_num=local_episode_id, seed=seed_value, is_test=True, **args)
+            eval_env_ready = True
+        except UnStableError:
+            safe_close_env(task_env)
+            print(f"skip unstable seed={seed_value} (eval setup)")
+            skip_reason = "unstable"
+        except Exception as e:
+            safe_close_env(task_env)
+            print(f"skip seed={seed_value} setup error: {type(e).__name__}: {e}")
+            skip_reason = "setup_error"
 
-    episode_id = allocate_batch_episode_id(episode_counter, test_num)
+    episode_id = allocate_batch_episode_id(
+        episode_counter, test_num, seed_value, skip_reason is None,
+        next_seed, admission_condition, stop_event
+    )
+    if skip_reason is not None:
+        args["render_freq"] = render_freq
+        return {"type": "seed_skipped", "worker_id": worker_id, "seed": seed_value, "reason": skip_reason}
     if episode_id is None:
+        if eval_env_ready:
+            safe_close_env(task_env)
         args["render_freq"] = render_freq
         return {"type": "episode_slot_exhausted", "worker_id": worker_id}
 
-    args["render_freq"] = render_freq
-    try:
-        task_env.setup_demo(now_ep_num=episode_id, seed=seed_value, is_test=True, **args)
-    except UnStableError:
-        safe_close_env(task_env)
-        print(f"skip unstable seed={seed_value} (eval setup)")
-        return {"type": "seed_skipped", "worker_id": worker_id, "seed": seed_value, "reason": "unstable"}
+    task_env.ep_num = episode_id
 
-    instruction = build_instruction(args, episode_info, instruction_type, test_num)
+    instruction = build_instruction(args, episode_info, instruction_type, test_num, seed_value)
     task_env.set_instruction(instruction=instruction)
 
     if task_env.eval_video_path is not None:
@@ -704,13 +768,11 @@ def run_one_batch_episode(
                 frequency=frequency,
                 task_env=task_env,
             )
-            model_client.call(func_name="update_obs", obs=xpl_obs)
-            action_chunk = normalize_action_chunk(model_client.call(func_name="get_action"))
-            if len(action_chunk) == 0:
-                raise RuntimeError("Policy returned an empty action chunk.")
+            call_policy_update_obs(model_client, xpl_obs)
+            action_chunk = query_policy_action_chunk(model_client)
 
             for action_idx, action in enumerate(action_chunk):
-                flat_action, robotwin_action_type = xpolicylab_action_to_robotwin(
+                flat_action, robotwin_action_type = convert_policy_action(
                     action,
                     action_type=action_type,
                     current_observation=observation,
@@ -731,10 +793,17 @@ def run_one_batch_episode(
                     frequency=frequency,
                     task_env=task_env,
                 )
-                model_client.call(func_name="update_obs", obs=xpl_obs)
+                call_policy_update_obs(model_client, xpl_obs)
 
             if succ:
                 break
+    except PolicyEvaluationError:
+        if task_env.eval_video_path is not None:
+            task_env._del_eval_video_ffmpeg()
+        safe_close_env(task_env)
+        if task_env.render_freq:
+            task_env.viewer.close()
+        raise
     except Exception:
         print(f"\n\033[91mPolicy rollout error in worker {worker_id}:\033[0m")
         print(traceback.format_exc())
@@ -798,8 +867,17 @@ def eval_remote_policy(
     clear_cache_freq = args["clear_cache_freq"]
     args["eval_mode"] = True
     consecutive_env_errors = 0
+    max_seed_attempts = int(usr_args.get("max_seed_attempts") or max(test_num * 50, 20))
+    attempted_seeds = 0
 
     while succ_seed < test_num:
+        if attempted_seeds >= max_seed_attempts:
+            raise RuntimeError(
+                f"Serial eval exhausted max_seed_attempts={max_seed_attempts} "
+                f"after completing {task_env.test_num}/{test_num} episodes "
+                f"(last_seed={now_seed - 1})."
+            )
+        attempted_seeds += 1
         render_freq = args["render_freq"]
         args["render_freq"] = 0
         episode_info = {"info": {}}
@@ -843,7 +921,7 @@ def eval_remote_policy(
 
         succ_seed += 1
 
-        instruction = build_instruction(args, episode_info, instruction_type, test_num)
+        instruction = build_instruction(args, episode_info, instruction_type, test_num, now_seed)
         task_env.set_instruction(instruction=instruction)
 
         if task_env.eval_video_path is not None:
@@ -890,13 +968,11 @@ def eval_remote_policy(
                     frequency=frequency,
                     task_env=task_env,
                 )
-                model_client.call(func_name="update_obs", obs=xpl_obs)
-                action_chunk = normalize_action_chunk(model_client.call(func_name="get_action"))
-                if len(action_chunk) == 0:
-                    raise RuntimeError("Policy returned an empty action chunk.")
+                call_policy_update_obs(model_client, xpl_obs)
+                action_chunk = query_policy_action_chunk(model_client)
 
                 for action_idx, action in enumerate(action_chunk):
-                    flat_action, robotwin_action_type = xpolicylab_action_to_robotwin(
+                    flat_action, robotwin_action_type = convert_policy_action(
                         action,
                         action_type=action_type,
                         current_observation=observation,
@@ -918,10 +994,17 @@ def eval_remote_policy(
                         frequency=frequency,
                         task_env=task_env,
                     )
-                    model_client.call(func_name="update_obs", obs=xpl_obs)
+                    call_policy_update_obs(model_client, xpl_obs)
 
                 if succ:
                     break
+        except PolicyEvaluationError:
+            if task_env.eval_video_path is not None:
+                task_env._del_eval_video_ffmpeg()
+            safe_close_env(task_env)
+            if task_env.render_freq:
+                task_env.viewer.close()
+            raise
         except Exception:
             rollout_failed = True
             print("\n\033[91mPolicy rollout error:\033[0m")
@@ -976,20 +1059,81 @@ def eval_remote_policy(
     return now_seed, task_env.suc
 
 
-def build_instruction(args: dict[str, Any], episode_info: dict[str, Any], instruction_type: str | None, test_num: int) -> str:
+def build_instruction(args: dict[str, Any], episode_info: dict[str, Any], instruction_type: str | None, test_num: int, seed: int) -> str:
     if not instruction_type:
         return args["task_name"]
 
     try:
         episode_info_list = [episode_info.get("info", {})]
-        results = generate_episode_descriptions(args["task_name"], episode_info_list, test_num)
+        results = generate_episode_descriptions(
+            args["task_name"], episode_info_list, test_num, seed=seed
+        )
         candidates = results[0].get(instruction_type)
         if candidates:
-            return np.random.choice(candidates)
+            # Dedicated stream rather than np.random: the global NumPy RNG has
+            # already been advanced by an amount that depends on how the env was
+            # built, so np.random.choice made the prompt differ between paired
+            # runs that share a seed. Same "<seed>:<tag>" convention as
+            # episode_rng() in generate_episode_instructions.py.
+            return random.Random(f"{seed}:select").choice(candidates)
     except Exception:
         print("Failed to generate episode instruction; using task name as instruction.")
 
     return args["task_name"]
+
+
+class PolicyEvaluationError(RuntimeError):
+    """Fatal error from the policy RPC boundary or an invalid action payload."""
+
+
+def call_policy_update_obs(model_client, xpl_obs: Mapping[str, Any]) -> None:
+    try:
+        model_client.call(func_name="update_obs", obs=xpl_obs)
+    except Exception as exc:
+        raise PolicyEvaluationError(
+            f"Policy update_obs failed: {type(exc).__name__}: {exc}"
+        ) from exc
+
+
+def query_policy_action_chunk(model_client) -> list[Any]:
+    try:
+        action_chunk = normalize_action_chunk(model_client.call(func_name="get_action"))
+    except Exception as exc:
+        raise PolicyEvaluationError(
+            f"Policy get_action failed: {type(exc).__name__}: {exc}"
+        ) from exc
+    if len(action_chunk) == 0:
+        raise PolicyEvaluationError("Policy returned an empty action chunk.")
+    return action_chunk
+
+
+def _all_finite(values: Any) -> bool:
+    if hasattr(values, "flat"):
+        return all(math.isfinite(float(v)) for v in values.flat)
+    if isinstance(values, (list, tuple)):
+        return all(_all_finite(v) for v in values)
+    return math.isfinite(float(values))
+
+
+def convert_policy_action(
+    action: Any,
+    *,
+    action_type: str,
+    current_observation: Mapping[str, Any],
+) -> tuple[Any, str]:
+    try:
+        flat_action, robotwin_action_type = xpolicylab_action_to_robotwin(
+            action,
+            action_type=action_type,
+            current_observation=current_observation,
+        )
+        if not _all_finite(flat_action):
+            raise ValueError("Policy action contains non-finite values (NaN/Inf).")
+    except Exception as exc:
+        raise PolicyEvaluationError(
+            f"Invalid policy action: {type(exc).__name__}: {exc}"
+        ) from exc
+    return flat_action, robotwin_action_type
 
 
 def reset_policy(model_client) -> None:

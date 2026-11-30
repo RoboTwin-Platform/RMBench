@@ -3,6 +3,7 @@ import json
 import numpy as np
 import os
 import sys
+import tempfile
 from pathlib import Path
 from .images_to_video import images_to_video
 
@@ -102,6 +103,44 @@ def _write_camera_group(vision, target_name, colors, source_camera=None):
         target_camera.create_dataset("extrinsics_matrix", data=_to_4x4(extrinsic)[:-1])
 
 
+def is_valid_xpolicylab_hdf5(hdf5_path):
+    """Return True if hdf5_path is a readable, structurally complete XPolicyLab episode file."""
+    if not os.path.isfile(hdf5_path) or os.path.getsize(hdf5_path) == 0:
+        return False
+    try:
+        with h5py.File(hdf5_path, "r") as f:
+            for key in ("data_format_version", "instructions", "additional_info", "state", "action", "vision"):
+                if key not in f:
+                    return False
+            if "frequency" not in f["additional_info"]:
+                return False
+            state_keys = list(f["state"].keys())
+            action_keys = list(f["action"].keys())
+            if not state_keys or not action_keys:
+                return False
+            expected_len = f["state"][state_keys[0]].shape[0]
+            if expected_len <= 0:
+                return False
+            for k in state_keys:
+                if f["state"][k].shape[0] != expected_len:
+                    return False
+            for k in action_keys:
+                if f["action"][k].shape[0] != expected_len:
+                    return False
+            vision_cams = list(f["vision"].keys())
+            if not vision_cams:
+                return False
+            for cam in vision_cams:
+                cam_group = f["vision"][cam]
+                if "colors" not in cam_group or "shape" not in cam_group:
+                    return False
+                if cam_group["colors"].shape[0] != expected_len:
+                    return False
+        return True
+    except (OSError, KeyError, ValueError, RuntimeError):
+        return False
+
+
 def create_xpolicylab_hdf5(data, hdf5_path, instructions, frequency):
     joints = data["joint_action"]
     frame_num = len(joints["left_arm"])
@@ -112,63 +151,77 @@ def create_xpolicylab_hdf5(data, hdf5_path, instructions, frequency):
     if not instruction_values:
         instruction_values = [""]
 
-    with h5py.File(hdf5_path, "w") as f:
-        string_dtype = h5py.string_dtype(encoding="utf-8")
-        f.attrs["source_format"] = "RMBench"
-        f.attrs["source_path"] = "native_collection"
-        f.create_dataset("data_format_version", data="v1.0", dtype=string_dtype)
-        f.create_dataset(
-            "instructions",
-            data=json.dumps(instruction_values, ensure_ascii=False),
-            dtype=string_dtype,
-        )
-        f.create_group("additional_info").create_dataset(
-            "frequency", data=np.asarray(frequency, dtype=np.int32)
-        )
-
-        state = f.create_group("state")
-        action = f.create_group("action")
-        joint_fields = [
-            ("left_arm", "left_arm_joint_states"),
-            ("left_gripper", "left_ee_joint_states"),
-            ("right_arm", "right_arm_joint_states"),
-            ("right_gripper", "right_ee_joint_states"),
-        ]
-        for source_name, target_name in joint_fields:
-            if source_name not in joints:
-                continue
-            values = _ensure_2d(joints[source_name])
-            state.create_dataset(target_name, data=values[:-1])
-            action.create_dataset(target_name, data=values[1:])
-
-        endpose = data.get("endpose", {})
-        for source_name, target_name in [
-            ("left_endpose", "left_ee_poses"),
-            ("right_endpose", "right_ee_poses"),
-        ]:
-            if source_name not in endpose:
-                continue
-            values = _ensure_2d(endpose[source_name])
-            state.create_dataset(target_name, data=values[:-1])
-            action.create_dataset(target_name, data=values[1:])
-
-        vision = f.create_group("vision")
-        observations = data["observation"]
-        for source_name, target_name in CAMERA_MAP.items():
-            if source_name not in observations or "rgb" not in observations[source_name]:
-                continue
-            source_camera = observations[source_name]
-            _write_camera_group(
-                vision,
-                target_name,
-                np.asarray(source_camera["rgb"])[:-1],
-                source_camera,
+    hdf5_dir = os.path.dirname(os.path.abspath(hdf5_path))
+    os.makedirs(hdf5_dir, exist_ok=True)
+    tmp_fd, tmp_path = tempfile.mkstemp(prefix=".tmp_", suffix=".hdf5", dir=hdf5_dir)
+    os.close(tmp_fd)
+    try:
+        with h5py.File(tmp_path, "w") as f:
+            string_dtype = h5py.string_dtype(encoding="utf-8")
+            f.attrs["source_format"] = "RMBench"
+            f.attrs["source_path"] = "native_collection"
+            f.create_dataset("data_format_version", data="v1.0", dtype=string_dtype)
+            f.create_dataset(
+                "instructions",
+                data=json.dumps(instruction_values, ensure_ascii=False),
+                dtype=string_dtype,
+            )
+            f.create_group("additional_info").create_dataset(
+                "frequency", data=np.asarray(frequency, dtype=np.int32)
             )
 
-        # RMBench stores the extra view as a top-level RGB array.
-        third_view = data.get("third_view_rgb")
-        if third_view is not None and "cam_third_view" not in vision:
-            _write_camera_group(vision, "cam_third_view", np.asarray(third_view)[:-1])
+            state = f.create_group("state")
+            action = f.create_group("action")
+            joint_fields = [
+                ("left_arm", "left_arm_joint_states"),
+                ("left_gripper", "left_ee_joint_states"),
+                ("right_arm", "right_arm_joint_states"),
+                ("right_gripper", "right_ee_joint_states"),
+            ]
+            for source_name, target_name in joint_fields:
+                if source_name not in joints:
+                    continue
+                values = _ensure_2d(joints[source_name])
+                state.create_dataset(target_name, data=values[:-1])
+                action.create_dataset(target_name, data=values[1:])
+
+            endpose = data.get("endpose", {})
+            for source_name, target_name in [
+                ("left_endpose", "left_ee_poses"),
+                ("right_endpose", "right_ee_poses"),
+            ]:
+                if source_name not in endpose:
+                    continue
+                values = _ensure_2d(endpose[source_name])
+                state.create_dataset(target_name, data=values[:-1])
+                action.create_dataset(target_name, data=values[1:])
+
+            vision = f.create_group("vision")
+            observations = data["observation"]
+            for source_name, target_name in CAMERA_MAP.items():
+                if source_name not in observations or "rgb" not in observations[source_name]:
+                    continue
+                source_camera = observations[source_name]
+                _write_camera_group(
+                    vision,
+                    target_name,
+                    np.asarray(source_camera["rgb"])[:-1],
+                    source_camera,
+                )
+
+            # RMBench stores the extra view as a top-level RGB array.
+            third_view = data.get("third_view_rgb")
+            if third_view is not None and "cam_third_view" not in vision:
+                _write_camera_group(vision, "cam_third_view", np.asarray(third_view)[:-1])
+
+        os.replace(tmp_path, hdf5_path)
+    except BaseException:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+        raise
 
     return frame_num - 1
 

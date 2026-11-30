@@ -17,16 +17,17 @@ import time
 from argparse import ArgumentParser
 
 from description.utils.generate_episode_instructions import generate_episode_descriptions
+from envs.utils.pkl2hdf5 import is_valid_xpolicylab_hdf5
 
 current_file_path = os.path.abspath(__file__)
 parent_directory = os.path.dirname(current_file_path)
 
 
-def build_episode_instructions(args, episode_info, episode_idx):
+def build_episode_instructions(args, episode_info, episode_idx, seed):
     fallback = args["task_name"].replace("_", " ")
     info = episode_info.get("info", {}) if isinstance(episode_info, dict) else {}
     generated = generate_episode_descriptions(
-        args["task_name"], [info], int(args.get("language_num") or 100)
+        args["task_name"], [info], int(args.get("language_num") or 100), seed=seed
     )
     if generated:
         episode_descriptions = generated[0]
@@ -47,6 +48,7 @@ def build_episode_instructions(args, episode_info, episode_idx):
     ) as file:
         json.dump(
             {
+                "seed": seed,
                 "seen": episode_descriptions["seen"],
                 "unseen": episode_descriptions["unseen"],
             },
@@ -176,10 +178,18 @@ def run(TASK_ENV, args):
                 TASK_ENV.play_once()
 
                 if TASK_ENV.plan_success and TASK_ENV.check_success():
-                    print(f"simulate data episode {suc_num} success! (seed = {epid})")
-                    seed_list.append(epid)
-                    TASK_ENV.save_traj_data(suc_num)
-                    suc_num += 1
+                    joints_ok, joint_excess = TASK_ENV.planned_joints_legal()
+                    if not joints_ok:
+                        print(
+                            f"simulate data episode {suc_num} fail! (seed = {epid}) "
+                            f"planned joints exceed limits (excess={joint_excess:.3f} rad)"
+                        )
+                        fail_num += 1
+                    else:
+                        print(f"simulate data episode {suc_num} success! (seed = {epid})")
+                        seed_list.append(epid)
+                        TASK_ENV.save_traj_data(suc_num)
+                        suc_num += 1
                 else:
                     print(f"simulate data episode {suc_num} fail! (seed = {epid})")
                     fail_num += 1
@@ -242,7 +252,15 @@ def run(TASK_ENV, args):
             file_path = os.path.join(
                 args["save_path"], "data", f"episode_{idx:07d}.hdf5"
             )
-            return os.path.exists(file_path)
+            if not os.path.exists(file_path):
+                return False
+            if is_valid_xpolicylab_hdf5(file_path):
+                return True
+            print(
+                f"\033[93m[Collect Resume]\033[0m Corrupted or incomplete HDF5 detected at "
+                f"{file_path}; it will be re-collected."
+            )
+            return False
 
         while exist_hdf5(st_idx):
             st_idx += 1
@@ -269,6 +287,15 @@ def run(TASK_ENV, args):
                 info_db = json.load(file)
 
             info = TASK_ENV.play_once()
+            plan_ok = bool(TASK_ENV.plan_success)
+            succ_ok = bool(TASK_ENV.check_success())
+            if not (plan_ok and succ_ok):
+                TASK_ENV.close_env(clear_cache=((episode_idx + 1) % clear_cache_freq == 0))
+                raise AssertionError(
+                    f"Collect Error: episode {episode_idx} (seed={seed_list[episode_idx]}) "
+                    f"failed during replay (plan_success={plan_ok}, check_success={succ_ok})"
+                )
+
             info_db[f"episode_{episode_idx}"] = info
 
             with open(info_file_path, "w", encoding="utf-8") as file:
@@ -283,13 +310,14 @@ def run(TASK_ENV, args):
             with open(language_annotation_json_path, "w", encoding="utf-8") as file:
                 json.dump(language_annotation, file, ensure_ascii=False, indent=4)
 
-            episode_descriptions = build_episode_instructions(args, info, episode_idx)
+            episode_descriptions = build_episode_instructions(
+                args, info, episode_idx, seed_list[episode_idx]
+            )
             TASK_ENV.close_env(clear_cache=((episode_idx + 1) % clear_cache_freq == 0))
             TASK_ENV.merge_pkl_to_hdf5_video(
                 instructions=episode_descriptions["seen"],
             )
             TASK_ENV.remove_data_cache()
-            assert TASK_ENV.check_success(), "Collect Error"
 
 
 if __name__ == "__main__":

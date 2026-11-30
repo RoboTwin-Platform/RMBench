@@ -16,6 +16,8 @@ from .planner import CuroboPlanner
 import torch.multiprocessing as mp
 mp.set_start_method("spawn", force=True)
 
+from envs.utils.pose_validation import check_pose_finite as _check_pose_finite
+
 class Robot:
 
     def __init__(self, scene, need_topp=False, **kwargs):
@@ -135,15 +137,28 @@ class Robot:
     def reset(self, scene, need_topp=False, **kwargs):
         self._init_robot_(scene, need_topp, **kwargs)
 
-        if self.communication_flag:
-            if hasattr(self, "left_conn") and self.left_conn:
+        # set_planner() may never have completed (e.g. CuroboPlanner init failed
+        # on a broken curobo/warp-lang install or a missing curobo.yml), so
+        # communication_flag and the planner/conn attributes can all be missing.
+        # Read them defensively and retry set_planner() in that case: retrying
+        # re-raises the real planner-init error, instead of this reset() dying
+        # with a misleading "no attribute 'left_planner'" AttributeError.
+        if getattr(self, "communication_flag", False):
+            if not (hasattr(self, "left_conn") and self.left_conn) or not (
+                hasattr(self, "right_conn") and self.right_conn
+            ):
+                self.set_planner(scene=scene)
+            else:
                 self.left_conn.send({"cmd": "reset"})
                 _ = self.left_conn.recv()
-            if hasattr(self, "right_conn") and self.right_conn:
                 self.right_conn.send({"cmd": "reset"})
                 _ = self.right_conn.recv()
         else:
-            if not isinstance(self.left_planner, CuroboPlanner) or (self.is_dual_arm and not isinstance(self.right_planner, CuroboPlanner)):
+            left_planner = getattr(self, "left_planner", None)
+            right_planner = getattr(self, "right_planner", None)
+            if not isinstance(left_planner, CuroboPlanner) or (
+                self.is_dual_arm and not isinstance(right_planner, CuroboPlanner)
+            ):
                 self.set_planner(scene=scene)
 
         self.init_joints()
@@ -596,6 +611,7 @@ class Robot:
 
     def get_left_orig_endpose(self):
         pose = self.left_ee.global_pose
+        _check_pose_finite(pose, "left", "original end pose")
         global_trans_matrix = self.left_global_trans_matrix
         pose.p = pose.p - self.left_entity_origion_pose.p
         pose.p = t3d.quaternions.quat2mat(self.left_entity_origion_pose.q).T @ pose.p
@@ -605,6 +621,7 @@ class Robot:
 
     def get_right_orig_endpose(self):
         pose = self.right_ee.global_pose
+        _check_pose_finite(pose, "right", "original end pose")
         global_trans_matrix = self.right_global_trans_matrix
         pose.p = pose.p - self.right_entity_origion_pose.p
         pose.p = t3d.quaternions.quat2mat(self.right_entity_origion_pose.q).T @ pose.p
@@ -620,6 +637,7 @@ class Robot:
         global_trans_matrix = (self.left_global_trans_matrix if arm_tag == "left" else self.right_global_trans_matrix)
         delta_matrix = (self.left_delta_matrix if arm_tag == "left" else self.right_delta_matrix)
         ee_pose = (self.left_ee.global_pose if arm_tag == "left" else self.right_ee.global_pose)
+        _check_pose_finite(ee_pose, arm_tag, "end-effector pose")
         endpose_arr = np.eye(4)
         endpose_arr[:3, :3] = (t3d.quaternions.quat2mat(ee_pose.q) @ global_trans_matrix @ delta_matrix)
         dis = gripper_bias

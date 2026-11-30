@@ -324,10 +324,10 @@ class Base_Task(gym.Env):
     def get_cluttered_table(self, cluttered_numbers=10, xlim=[-0.59, 0.59], ylim=[-0.34, 0.34], zlim=[0.741]):
         self.record_cluttered_objects = []  # record cluttered objects
 
-        xlim[0] += self.table_xy_bias[0]
-        xlim[1] += self.table_xy_bias[0]
-        ylim[0] += self.table_xy_bias[1]
-        ylim[1] += self.table_xy_bias[1]
+        # Rebind instead of mutating: the defaults are shared across calls, so
+        # in-place updates would accumulate the table offset (see #288).
+        xlim = [xlim[0] + self.table_xy_bias[0], xlim[1] + self.table_xy_bias[0]]
+        ylim = [ylim[0] + self.table_xy_bias[1], ylim[1] + self.table_xy_bias[1]]
 
         if np.random.rand() < self.clean_background_rate:
             return
@@ -543,6 +543,73 @@ class Base_Task(gym.Env):
         pkl_dic = self.get_obs()
         save_pkl(self.folder_path["cache"] + f"{self.FRAME_IDX}.pkl", pkl_dic)  # use cache
         self.FRAME_IDX += 1
+
+    # Bound applied to a joint whose URDF limit is a placeholder: curobo plans
+    # in unwrapped joint space, so on such a joint any planned value past ±π is
+    # a wrap of a reachable pose, not a distinct pose.
+    _JOINT_WRAP_LIMIT = math.pi
+    # A URDF limit at or beyond ±2π constrains nothing a wrap check cares about
+    # and is treated as a placeholder (aloha-agilex and ARX-X5 write ±10 rad).
+    _JOINT_LIMIT_PLACEHOLDER = 2 * math.pi
+
+    @classmethod
+    def _arm_joint_bounds(cls, arm_joints):
+        """Per-joint (lower, upper) legality bounds, ordered like the columns of
+        a planned path's ``position`` array. A credible URDF limit is used as is
+        — franka's joint6 legally reaches 3.752 rad — while a placeholder limit
+        falls back to ±π to catch unwrapped plans."""
+        bounds = []
+        for joint in arm_joints:
+            limits = np.asarray(joint.get_limits(), dtype=np.float64).reshape(-1)
+            lower, upper = float(limits[0]), float(limits[1])
+            if not (lower >= -cls._JOINT_LIMIT_PLACEHOLDER):  # False for -inf/nan
+                lower = -cls._JOINT_WRAP_LIMIT
+            if not (upper <= cls._JOINT_LIMIT_PLACEHOLDER):
+                upper = cls._JOINT_WRAP_LIMIT
+            bounds.append((lower, upper))
+        return np.asarray(bounds, dtype=np.float64)
+
+    @classmethod
+    def _joint_path_excess(cls, joint_path, bounds):
+        """The farthest any planned waypoint strays outside its joint's bounds,
+        in radians; 0.0 when every waypoint is legal."""
+        excess = 0.0
+        for item in joint_path or []:
+            if not isinstance(item, dict):
+                continue
+            position = item.get("position")
+            if position is None:
+                continue
+            values = np.asarray(position, dtype=np.float64)
+            if values.size == 0:
+                continue
+            values = values.reshape(-1, values.shape[-1])
+            if len(bounds) and values.shape[1] == len(bounds):
+                over = np.maximum(bounds[:, 0] - values, values - bounds[:, 1])
+            else:
+                # Unknown column layout; fall back to the wrap bound everywhere.
+                over = np.abs(values) - cls._JOINT_WRAP_LIMIT
+            excess = max(excess, float(over.max()))
+        return excess
+
+    def planned_joints_legal(self):
+        """Planned arm joints must stay inside each joint's legal range: the
+        URDF limit where it is a real hardware bound, ±π where the URDF leaves
+        the joint effectively unbounded and a larger value can only be curobo
+        planning an unwrapped wrap."""
+        excess = self._joint_path_excess(
+            self.left_joint_path,
+            self._arm_joint_bounds(self.robot.left_arm_joints),
+        )
+        if getattr(self, "is_dual_arm", True):
+            excess = max(
+                excess,
+                self._joint_path_excess(
+                    self.right_joint_path,
+                    self._arm_joint_bounds(self.robot.right_arm_joints),
+                ),
+            )
+        return excess <= 0.0, excess
 
     def save_traj_data(self, idx):
         file_path = os.path.join(self.save_dir, "_traj_data", f"episode{idx}.pkl")
@@ -1253,6 +1320,10 @@ class Base_Task(gym.Env):
             target_dis=grasp_dis,
             contact_point_id=contact_point_id,
         )
+        if pre_grasp_pose is None or grasp_pose is None:
+            # no contact point has a reachable grasp pose (choose_best_pose found no plan): a planning failure
+            self.plan_success = False
+            return None, []
         if pre_grasp_pose == grasp_pose:
             return arm_tag, [
                 Action(arm_tag, "move", target_pose=pre_grasp_pose),
@@ -1546,6 +1617,15 @@ class Base_Task(gym.Env):
             self.viewer.render()
 
         actions = np.array([action])
+        if not np.all(np.isfinite(actions)):
+            bad_indices = np.argwhere(~np.isfinite(actions)).tolist()
+            raise ValueError(
+                f"Policy produced non-finite action value(s) (NaN/Inf) at (row, dim) "
+                f"index/indices {bad_indices} (action_type='{action_type}', step "
+                f"{self.take_action_cnt}). This usually indicates a mismatch between "
+                "the checkpoint and the action type, normalization statistics, or "
+                "robot configuration. Please verify the predicted actions."
+            )
         if not self.is_dual_arm:
             left_jointstate = self.robot.get_left_arm_jointState()
             left_arm_dim = len(left_jointstate) - 1 if action_type == 'qpos' else 7
