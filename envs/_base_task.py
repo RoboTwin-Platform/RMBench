@@ -676,9 +676,10 @@ class Base_Task(gym.Env):
         self.close()
 
     def _del_eval_video_ffmpeg(self):
-        if self.eval_video_ffmpeg:
-            self.eval_video_ffmpeg.stdin.close()
-            self.eval_video_ffmpeg.wait()
+        ffmpeg = getattr(self, "eval_video_ffmpeg", None)
+        if ffmpeg:
+            ffmpeg.stdin.close()
+            ffmpeg.wait()
             del self.eval_video_ffmpeg
 
     def delay(self, delay_time, save_freq=None, language_annotation=None):
@@ -1606,8 +1607,10 @@ class Base_Task(gym.Env):
 
         eval_video_freq = 1  # fixed
         if (self.eval_video_path is not None and self.take_action_cnt % eval_video_freq == 0):
-            # self.eval_video_ffmpeg.stdin.write(self.now_obs["observation"]["head_camera"]["rgb"].tobytes())
-            self.eval_video_ffmpeg.stdin.write(self.now_obs["third_view_rgb"].tobytes())
+            eval_frame = self.now_obs.get("third_view_rgb")
+            if eval_frame is None:
+                eval_frame = self.now_obs["observation"]["head_camera"]["rgb"]
+            self.eval_video_ffmpeg.stdin.write(eval_frame.tobytes())
 
         self.take_action_cnt += 1
         print(f"step: \033[92m{self.take_action_cnt} / {self.step_lim}\033[0m", end="\r")
@@ -1666,12 +1669,11 @@ class Base_Task(gym.Env):
             right_gripper_path = np.hstack((right_current_gripper, right_gripper_actions))
 
         if action_type == 'qpos':
-            left_current_qpos, right_current_qpos = (
-                current_jointstate[:left_arm_dim],
-                current_jointstate[left_arm_dim + 1:left_arm_dim + right_arm_dim + 1],
-            )
+            left_current_qpos = current_jointstate[:left_arm_dim]
             left_path = np.vstack((left_current_qpos, left_arm_actions))
-            right_path = np.vstack((right_current_qpos, right_arm_actions))
+            if self.is_dual_arm:
+                right_current_qpos = current_jointstate[left_arm_dim + 1:left_arm_dim + right_arm_dim + 1]
+                right_path = np.vstack((right_current_qpos, right_arm_actions))
 
             # ========== TOPP ==========
             # TODO
@@ -1772,8 +1774,7 @@ class Base_Task(gym.Env):
         # ========== Control Loop ==========
         while now_left_id < left_n_step or (self.is_dual_arm and now_right_id < right_n_step):
             
-            if (now_left_id < left_n_step):
-            # if (now_left_id < left_n_step and now_left_id / left_n_step <= now_right_id / right_n_step):
+            if now_left_id < left_n_step and (not self.is_dual_arm or now_left_id / left_n_step <= now_right_id / right_n_step):
                 if topp_left_flag:
                     self.robot.set_arm_joints(
                         left_result["position"][now_left_id],
@@ -1803,7 +1804,10 @@ class Base_Task(gym.Env):
                 self.eval_success = True
                 self.get_obs() # update obs
                 if (self.eval_video_path is not None):
-                    self.eval_video_ffmpeg.stdin.write(self.now_obs["third_view_rgb"].tobytes())
+                    eval_frame = self.now_obs.get("third_view_rgb")
+                    if eval_frame is None:
+                        eval_frame = self.now_obs["observation"]["head_camera"]["rgb"]
+                    self.eval_video_ffmpeg.stdin.write(eval_frame.tobytes())
                 return
 
         self._update_render()

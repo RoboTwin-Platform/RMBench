@@ -100,6 +100,8 @@ class blocks_ranking_try(Base_Task):
                 if self.check_success():
                     self.info["info"] = {}
                     return self.info
+            self.info["info"] = {}
+            return self.info
 
     def swap_blocks(self, block_a, block_b, a_name, b_name):
         self.move(self.grasp_actor(block_a, arm_tag="right", pre_grasp_dis=0.05), language_annotation=f'Swap the {a_name} block and the {b_name} block.')

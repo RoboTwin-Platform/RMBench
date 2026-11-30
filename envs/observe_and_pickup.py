@@ -79,7 +79,7 @@ class observe_and_pickup(Base_Task):
                     except ValueError:
                         continue
 
-                return available_ids
+                return sorted(available_ids)
             
             
             object_list = ["009_toycar", "010_mouse", "011_stapler", "012_bell", "013_playingcards"]
